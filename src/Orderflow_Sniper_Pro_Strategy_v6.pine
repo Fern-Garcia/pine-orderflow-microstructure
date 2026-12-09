@@ -1,0 +1,282 @@
+//@version=6
+strategy("Orderflow Sniper Pro Strategy [Gamma + CVD v6]", shorttitle="OF Sniper Strat v6", overlay=true, initial_capital=10000, default_qty_type=strategy.percent_of_equity, default_qty_value=10, commission_type=strategy.commission.percent, commission_value=0.02, max_labels_count=300, max_lines_count=200)
+
+// ============================================================================
+// ESTRATEGIA TRADINGVIEW OPTIMIZADA (ENTRADAS TEMPRANAS + GAMMA/CVD + TV GRATIS)
+// ============================================================================
+grpP = "1. Presets Walk-Forward Lab 10 y Modo Rápido"
+useAutoPreset = input.bool(true, "Auto-detectar preset (XAUUSD/QQQ/NAS100/SPY/SPX/NVDA/GLD)", group=grpP)
+inCalcBars = input.int(1500, "Velas históricas a backtestear (Modo Rápido TV Gratis)", minval=300, maxval=5000, step=100, group=grpP)
+inSessMode = input.string("Auto (Acciones NY / CFD Londres+NY)", "Filtro de Sesión", options=["Auto (Acciones NY / CFD Londres+NY)", "Solo NY (09:30–16:30 ET)", "Londres + NY (02:00–17:00 ET)", "24 Horas (Sin filtro)"], group=grpP)
+inVpLookback = input.int(96, "Lookback VP", minval=30, maxval=250, group=grpP)
+inNBins = input.int(24, "Bins Perfil", minval=12, maxval=40, group=grpP)
+inHvnPct = input.float(75.0, "Percentil HVN %", minval=55.0, maxval=95.0, group=grpP)
+inImbRatio = input.float(2.2, "Ratio Imbalance", minval=1.5, maxval=6.0, group=grpP)
+inAbsMult = input.float(1.55, "Mult. Volumen Absorción", minval=1.0, maxval=4.0, group=grpP)
+inWickMin = input.float(0.32, "Mecha Min. Absorción", minval=0.2, maxval=0.75, group=grpP)
+inUseEma = input.bool(true, "Filtro EMA 50", group=grpP)
+inSlAtr = input.float(0.40, "Colchón SL × ATR14", minval=0.1, maxval=1.5, group=grpP)
+inRrTp2 = input.float(2.6, "TP2 Runner (R)", minval=1.5, maxval=5.0, group=grpP)
+
+tUp = str.upper(syminfo.ticker)
+isQqq = str.contains(tUp, "QQQ")
+isNdxCash = not isQqq and str.contains(tUp, "NDX") and not str.contains(tUp, "NDX100")
+isNasdaq = not isQqq and (isNdxCash or str.contains(tUp, "NAS100") or str.contains(tUp, "US100") or str.contains(tUp, "USTEC") or str.contains(tUp, "NDX100") or str.contains(tUp, "NQ1") or str.contains(tUp, "MNQ") or tUp == "NQ")
+isGld = str.contains(tUp, "GLD")
+isXau = not isGld and (str.contains(tUp, "XAU") or str.contains(tUp, "GOLD") or str.contains(tUp, "GC1") or str.contains(tUp, "MGC"))
+isSpy = str.contains(tUp, "SPY")
+isSpxCash = tUp == "SPX" or str.contains(tUp, "GSPC")
+isSpx = isSpxCash or str.contains(tUp, "US500") or str.contains(tUp, "SPX500") or str.contains(tUp, "ES1") or str.contains(tUp, "MES")
+isNvda = str.contains(tUp, "NVDA")
+isCfdOrFut = isXau or (isNasdaq and not isNdxCash) or (isSpx and not isSpxCash) or syminfo.type == "cfd" or syminfo.type == "futures" or syminfo.type == "forex"
+
+vpLb = useAutoPreset ? (isXau ? 144 : isNasdaq ? 144 : isQqq ? 96 : isSpy ? 144 : isSpx ? 60 : isNvda ? 60 : isGld ? 60 : inVpLookback) : inVpLookback
+hvnPct = useAutoPreset ? (isXau ? 80.0 : isNasdaq ? 72.0 : isQqq ? 72.0 : isSpy ? 80.0 : isSpx ? 72.0 : isNvda ? 80.0 : isGld ? 80.0 : inHvnPct) : inHvnPct
+imbRat = useAutoPreset ? (isNasdaq or isQqq or isSpy or isNvda ? 2.8 : isXau or isSpx or isGld ? 2.2 : inImbRatio) : inImbRatio
+absMult = useAutoPreset ? (isXau ? 1.55 : isNasdaq ? 1.85 : isQqq ? 1.55 : isSpy ? 1.25 : isSpx ? 1.85 : isNvda ? 1.55 : isGld ? 1.25 : inAbsMult) : inAbsMult
+wickMin = useAutoPreset ? (isQqq or isSpy ? 0.42 : isXau or isNasdaq or isSpx or isNvda or isGld ? 0.32 : inWickMin) : inWickMin
+emaFilt = useAutoPreset ? (isNasdaq or isSpy ? false : isXau or isQqq or isSpx or isNvda or isGld ? true : inUseEma) : inUseEma
+slAtr = useAutoPreset ? (isSpy ? 0.25 : isXau or isNasdaq or isQqq or isSpx or isNvda or isGld ? 0.40 : inSlAtr) : inSlAtr
+rrTp2 = useAutoPreset ? (isQqq or isSpx ? 3.2 : isXau or isNasdaq ? 2.6 : isSpy or isNvda or isGld ? 2.0 : inRrTp2) : inRrTp2
+
+string proxySym = isNdxCash ? "NASDAQ:QQQ" : isSpxCash ? "AMEX:SPY" : syminfo.tickerid
+float proxyVol = request.security(proxySym, timeframe.period, volume, ignore_invalid_symbol=true)
+bool useProxyVol = isSpxCash or (isNdxCash and (na(volume) or volume == 0)) or na(volume) or volume == 0
+float effVol = useProxyVol ? nz(proxyVol, 1.0) : volume
+
+float rngBar = math.max(high - low, syminfo.mintick)
+float uWick = high - math.max(open, close)
+float lWick = math.min(open, close) - low
+float cp0 = (close - low) / rngBar
+float buyFrac = math.min(0.92, math.max(0.08, 0.50 + 0.35 * (2.0 * cp0 - 1.0) + 0.15 * ((lWick - uWick) / rngBar)))
+float barBuyVol = effVol * buyFrac
+float barSellVol = math.max(0.0, effVol - barBuyVol)
+float deltaBar = barBuyVol - barSellVol
+
+float upAggr = barBuyVol * (0.5 + cp0)
+float dnAggr = barSellVol * (0.5 + (1.0 - cp0))
+float absChg = math.abs(close - nz(close[1], close))
+
+atr14 = ta.atr(14)
+atr5 = ta.atr(5)
+atr20 = ta.atr(20)
+ema21 = ta.ema(close, 21)
+ema50 = ta.ema(close, 50)
+vwapVal = ta.vwap(hlc3)
+volSma20 = ta.sma(effVol, 20)
+vpLow = ta.lowest(low, vpLb)[1]
+vpHigh = ta.highest(high, vpLb)[1]
+swLow3 = ta.lowest(low, 3)
+swHigh3 = ta.highest(high, 3)
+prevLow4 = ta.lowest(low, 4)[1]
+prevHigh4 = ta.highest(high, 4)[1]
+absChgSum10 = math.sum(absChg, 10)
+upFlow10 = math.sum(upAggr, 10)
+dnFlow10 = math.sum(dnAggr, 10)
+tNy = not na(time(timeframe.period, "0930-1630", "America/New_York"))
+tLonNy = not na(time(timeframe.period, "0200-1700", "America/New_York"))
+
+bool inHtf = timeframe.isdwm or timeframe.in_seconds(timeframe.period) >= 3600
+bool inRth = switch inSessMode
+    "24 Horas (Sin filtro)" => true
+    "Solo NY (09:30–16:30 ET)" => tNy
+    "Londres + NY (02:00–17:00 ET)" => tLonNy
+    => inHtf ? true : (isCfdOrFut ? tLonNy : tNy)
+
+float vRatio = effVol / math.max(volSma20, 1.0)
+float er10 = math.abs(close - nz(close[10], close)) / math.max(absChgSum10, syminfo.mintick)
+float volExp = atr5 / math.max(atr20, syminfo.mintick)
+bool isGammaNeg = (er10 >= 0.40) and (volExp >= 1.03)
+float callPct = 100.0 * upFlow10 / math.max(upFlow10 + dnFlow10, 1.0)
+float putPct = 100.0 - callPct
+
+var array<float> buyBins = array.new_float(inNBins, 0.0)
+var array<float> sellBins = array.new_float(inNBins, 0.0)
+var array<float> totBins = array.new_float(inNBins, 0.0)
+var array<float> sortedV = array.new_float(inNBins, 0.0)
+
+var int cachedVpBar = -1
+var float cVpLow = close
+var float cBinStep = syminfo.mintick
+var float cPocPx = close
+var float cVahPx = high
+var float cValPx = low
+var float cHvnThr = 0.0
+
+bool nearHvnBull = false
+bool nearHvnBear = false
+bool nearImbBull = false
+bool nearImbBear = false
+bool roomToCallWall = true
+bool roomToPutWall = true
+bool pbBullZone = false
+bool pbBearZone = false
+
+bool inCalcWin = (last_bar_index - bar_index <= inCalcBars) and bar_index > vpLb + 5
+
+if inCalcWin and inRth
+    if bar_index != cachedVpBar
+        cachedVpBar := bar_index
+        float vpSpan = math.max(vpHigh - vpLow, syminfo.mintick * inNBins)
+        cVpLow := vpLow
+        cBinStep := vpSpan / inNBins
+
+        array.fill(buyBins, 0.0)
+        array.fill(sellBins, 0.0)
+        array.fill(totBins, 0.0)
+
+        for k = 1 to vpLb
+            float mPx = 0.5 * (high[k] + low[k])
+            int bi = int(math.min(inNBins - 1, math.max(0, math.floor((mPx - cVpLow) / cBinStep))))
+            float bvK = nz(barBuyVol[k], 0.0)
+            float svK = nz(barSellVol[k], 0.0)
+            array.set(buyBins, bi, array.get(buyBins, bi) + bvK)
+            array.set(sellBins, bi, array.get(sellBins, bi) + svK)
+            array.set(totBins, bi, array.get(totBins, bi) + bvK + svK)
+
+        int pocIdx = 0
+        float maxV = 0.0
+        float sumAll = 0.0
+        for b = 0 to inNBins - 1
+            float tv = array.get(totBins, b)
+            sumAll += tv
+            array.set(sortedV, b, tv)
+            if tv > maxV
+                maxV := tv
+                pocIdx := b
+
+        cPocPx := cVpLow + (pocIdx + 0.5) * cBinStep
+        int loB = pocIdx
+        int hiB = pocIdx
+        float accVa = array.get(totBins, pocIdx)
+        while accVa < 0.70 * sumAll and (loB > 0 or hiB < inNBins - 1)
+            float vDn = loB > 0 ? array.get(totBins, loB - 1) : -1.0
+            float vUp = hiB < inNBins - 1 ? array.get(totBins, hiB + 1) : -1.0
+            if vUp >= vDn
+                hiB += 1
+                accVa += array.get(totBins, hiB)
+            else
+                loB -= 1
+                accVa += array.get(totBins, loB)
+        cValPx := cVpLow + loB * cBinStep
+        cVahPx := cVpLow + (hiB + 1) * cBinStep
+
+        array.sort(sortedV, order.ascending)
+        cHvnThr := array.get(sortedV, int(math.min(inNBins - 1, math.max(0, math.floor((hvnPct / 100.0) * (inNBins - 1))))))
+
+    float tol = 0.80 * atr14
+    float bestCwVol = -1.0
+    float bestPwVol = -1.0
+    float callWallPx = cVahPx
+    float putWallPx = cValPx
+
+    for b = 0 to inNBins - 1
+        float midB = cVpLow + (b + 0.5) * cBinStep
+        float tvB = array.get(totBins, b)
+        float bvB = array.get(buyBins, b)
+        float svB = array.get(sellBins, b)
+        if tvB >= cHvnThr and tvB > 0
+            if midB >= close - 0.10 * atr14 and tvB > bestCwVol
+                bestCwVol := tvB
+                callWallPx := midB
+            if midB <= close + 0.10 * atr14 and tvB > bestPwVol
+                bestPwVol := tvB
+                putWallPx := midB
+            if midB <= close + 0.35 * atr14 and (math.abs(low - midB) <= tol or (low <= midB and midB <= close))
+                nearHvnBull := true
+            if midB >= close - 0.35 * atr14 and (math.abs(high - midB) <= tol or (close <= midB and midB <= high))
+                nearHvnBear := true
+        if b > 0 and tvB > 0 and (bvB / math.max(array.get(sellBins, b - 1), 1.0)) >= imbRat
+            if math.abs(low - midB) <= tol
+                nearImbBull := true
+        if b < inNBins - 1 and tvB > 0 and (svB / math.max(array.get(buyBins, b + 1), 1.0)) >= imbRat
+            if math.abs(high - midB) <= tol
+                nearImbBear := true
+    if math.abs(low - cValPx) <= tol or math.abs(low - cPocPx) <= tol
+        nearHvnBull := true
+    if math.abs(high - cVahPx) <= tol or math.abs(high - cPocPx) <= tol
+        nearHvnBear := true
+
+    float gammaFlipPx = 0.5 * (vwapVal + cPocPx)
+    roomToCallWall := ((callWallPx - close) >= 0.45 * atr14) or isGammaNeg
+    roomToPutWall := ((close - putWallPx) >= 0.45 * atr14) or isGammaNeg
+    float l2Min = math.min(nz(low[1], low), low)
+    float h2Max = math.max(nz(high[1], high), high)
+    pbBullZone := (close > gammaFlipPx) and (l2Min <= math.max(vwapVal, ema21) + 0.35 * atr14 or math.abs(l2Min - cPocPx) <= 0.35 * atr14 or nearImbBull)
+    pbBearZone := (close < gammaFlipPx) and (h2Max >= math.min(vwapVal, ema21) - 0.35 * atr14 or math.abs(h2Max - cPocPx) <= 0.35 * atr14 or nearImbBear)
+
+bullAbs = inCalcWin and inRth and (vRatio >= absMult) and ((lWick / rngBar) >= wickMin) and (close > open - 0.15 * rngBar)
+bearAbs = inCalcWin and inRth and (vRatio >= absMult) and ((uWick / rngBar) >= wickMin) and (close < open + 0.15 * rngBar)
+
+cvdBullExhaust = inCalcWin and inRth and (low <= prevLow4 + 0.20 * atr14) and (buyFrac >= 0.53 or deltaBar > nz(deltaBar[1], 0.0)) and (cp0 >= 0.48)
+cvdBearExhaust = inCalcWin and inRth and (high >= prevHigh4 - 0.20 * atr14) and (buyFrac <= 0.47 or deltaBar < nz(deltaBar[1], 0.0)) and ((1.0 - cp0) >= 0.48)
+bullSweep = inCalcWin and inRth and (low < prevLow4) and (close > prevLow4) and (buyFrac >= 0.54)
+bearSweep = inCalcWin and inRth and (high > prevHigh4) and (close < prevHigh4) and (buyFrac <= 0.46)
+
+bullZone = nearHvnBull or nearImbBull
+bearZone = nearHvnBear or nearImbBear
+bullRegime = not emaFilt or (close >= ema50 - 0.40 * atr14)
+bearRegime = not emaFilt or (close <= ema50 + 0.40 * atr14)
+antiChase = rngBar <= 1.45 * atr14
+
+trigAbsL = (bullAbs or (cvdBullExhaust and vRatio >= 0.95)) and bullZone and roomToCallWall and bullRegime and ((not isGammaNeg) or (close >= ema50))
+trigSwpL = bullSweep and bullZone and (vRatio >= 1.05) and roomToCallWall and bullRegime
+trigPbL = pbBullZone and (isGammaNeg or callPct >= 55.0) and (close >= ema50) and (close > open) and (close > nz(high[1], high)) and (buyFrac >= 0.58) and (rngBar <= 1.25 * atr14)
+
+trigAbsS = (bearAbs or (cvdBearExhaust and vRatio >= 0.95)) and bearZone and roomToPutWall and bearRegime and ((not isGammaNeg) or (close <= ema50))
+trigSwpS = bearSweep and bearZone and (vRatio >= 1.05) and roomToPutWall and bearRegime
+trigPbS = pbBearZone and (isGammaNeg or putPct >= 55.0) and (close <= ema50) and (close < open) and (close < nz(low[1], low)) and (buyFrac <= 0.42) and (rngBar <= 1.25 * atr14)
+
+float maxVwapDist = isGammaNeg ? 3.20 * atr14 : 1.75 * atr14
+longCond = antiChase and (trigAbsL or trigSwpL or trigPbL) and ((close - swLow3) <= 1.65 * atr14) and ((close - vwapVal) <= maxVwapDist) and strategy.position_size <= 0
+shortCond = antiChase and (trigAbsS or trigSwpS or trigPbS) and ((swHigh3 - close) <= 1.65 * atr14) and ((vwapVal - close) <= maxVwapDist) and not longCond and strategy.position_size >= 0
+
+var float stSl = na
+var float stTp1 = na
+var float stTp2 = na
+var float stBe = na
+var bool tp1Done = false
+var int entryBar = 0
+
+if longCond
+    float rk = math.max(0.65 * atr14, math.min(2.2 * atr14, close - (swLow3 - slAtr * atr14)))
+    stSl := close - rk
+    stTp1 := close + 1.2 * rk
+    stTp2 := close + rrTp2 * rk
+    stBe := close
+    tp1Done := false
+    entryBar := bar_index
+    strategy.entry(isCfdOrFut ? "BUY_LONG" : "CALL_LONG", strategy.long)
+
+if shortCond
+    float rk = math.max(0.65 * atr14, math.min(2.2 * atr14, (swHigh3 + slAtr * atr14) - close))
+    stSl := close + rk
+    stTp1 := close - 1.2 * rk
+    stTp2 := close - rrTp2 * rk
+    stBe := close
+    tp1Done := false
+    entryBar := bar_index
+    strategy.entry(isCfdOrFut ? "SELL_SHORT" : "PUT_SHORT", strategy.short)
+
+if strategy.position_size > 0
+    if not tp1Done and high >= stTp1
+        tp1Done := true
+    float activeStopL = tp1Done ? math.max(stSl, stBe) : stSl
+    string eLong = isCfdOrFut ? "BUY_LONG" : "CALL_LONG"
+    strategy.exit("L_TP1", from_entry=eLong, qty_percent=50, limit=stTp1, stop=activeStopL)
+    strategy.exit("L_TP2", from_entry=eLong, limit=stTp2, stop=activeStopL)
+    if bar_index - entryBar >= 36
+        strategy.close(eLong, comment="TIME_3H")
+
+if strategy.position_size < 0
+    if not tp1Done and low <= stTp1
+        tp1Done := true
+    float activeStopS = tp1Done ? math.min(stSl, stBe) : stSl
+    string eShort = isCfdOrFut ? "SELL_SHORT" : "PUT_SHORT"
+    strategy.exit("S_TP1", from_entry=eShort, qty_percent=50, limit=stTp1, stop=activeStopS)
+    strategy.exit("S_TP2", from_entry=eShort, limit=stTp2, stop=activeStopS)
+    if bar_index - entryBar >= 36
+        strategy.close(eShort, comment="TIME_3H")
+
+plot(vwapVal, "VWAP", color=color.new(#F59E0B, 20), linewidth=2)
+plot(emaFilt ? ema50 : na, "EMA 50", color=color.new(#38BDF8, 45))

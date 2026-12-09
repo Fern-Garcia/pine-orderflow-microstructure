@@ -1,0 +1,514 @@
+//@version=6
+indicator("Orderflow Sniper Pro [Gamma + CVD + Dealer Hedging]", shorttitle="OF Sniper v6", overlay=true, max_boxes_count=200, max_labels_count=250, max_lines_count=100, max_bars_back=500)
+
+// ============================================================================
+// 1. PRESETS WALK-FORWARD CALIBRADOS + MOTOR RÁPIDO (TV GRATIS / CELULAR)
+// ============================================================================
+grpPre = "1. Presets Walk-Forward y Motor Rápido"
+useAutoPreset = input.bool(true, "Auto-detectar preset (XAUUSD/QQQ/NAS100/SPY/SPX/NVDA/GLD)", group=grpPre)
+inCalcBars = input.int(750, "Velas históricas a calcular (Modo Rápido TV Gratis)", minval=200, maxval=3000, step=50, group=grpPre)
+inSigValidBars = input.int(36, "Vigencia máxima de señal activa (velas)", minval=6, maxval=120, group=grpPre)
+inSessMode = input.string("Auto (Acciones NY / CFD Londres+NY)", "Filtro de Sesión", options=["Auto (Acciones NY / CFD Londres+NY)", "Solo NY (09:30–16:30 ET)", "Londres + NY (02:00–17:00 ET)", "24 Horas (Sin filtro)"], group=grpPre)
+inVpLookback = input.int(96, "Lookback Volume Profile (velas)", minval=30, maxval=250, group=grpPre)
+inNBins = input.int(24, "Niveles del Perfil (Bins)", minval=12, maxval=40, group=grpPre)
+inHvnPct = input.float(75.0, "Percentil HVN (%)", minval=55.0, maxval=95.0, step=1.0, group=grpPre)
+inImbRatio = input.float(2.2, "Ratio Imbalance Diagonal (x)", minval=1.5, maxval=6.0, step=0.1, group=grpPre)
+inAbsVolMult = input.float(1.55, "Multiplicador Volumen Absorción (x SMA20)", minval=1.0, maxval=4.0, step=0.05, group=grpPre)
+inWickMin = input.float(0.32, "Mecha mínima de Absorción (% rango)", minval=0.20, maxval=0.75, step=0.02, group=grpPre)
+inUseEmaFilter = input.bool(true, "Filtrar contra-tendencia con EMA 50", group=grpPre)
+inSlAtr = input.float(0.40, "Colchón Stop Loss (× ATR14)", minval=0.1, maxval=1.5, step=0.05, group=grpPre)
+inRrTp2 = input.float(2.6, "Objetivo TP2 Runner (R)", minval=1.5, maxval=5.0, step=0.2, group=grpPre)
+
+grpVis = "2. Visuales Móvil, Gamma y HUD"
+showProfile = input.bool(true, "Mostrar Perfil Lateral Derecho (Rojo/Verde + POC)", group=grpVis)
+showHvn = input.bool(true, "Mostrar Zonas HVN LEVEL y Etiquetas (%)", group=grpVis)
+showImb = input.bool(true, "Mostrar Shelves de Imbalance (Ratio x | Vol)", group=grpVis)
+showBubbles = input.bool(true, "Mostrar Burbujas Círculo de Absorción", group=grpVis)
+showVwap = input.bool(true, "Mostrar VWAP de Sesión y Value Area (VAH/VAL)", group=grpVis)
+showWalls = input.bool(true, "Mostrar Gamma Flip y Call/Put Walls", group=grpVis)
+showSignals = input.bool(true, "Mostrar Señales Tempranas y SL/TP1/TP2", group=grpVis)
+showHud = input.bool(true, "Mostrar HUD Móvil (Gamma/Hedging/C-P/Niveles)", group=grpVis)
+
+// Detección universal de tickers y presets Walk-Forward (Lab 10 Early-Entry + Gamma)
+tUp = str.upper(syminfo.ticker)
+isQqq = str.contains(tUp, "QQQ")
+isNdxCash = not isQqq and str.contains(tUp, "NDX") and not str.contains(tUp, "NDX100")
+isNasdaq = not isQqq and (isNdxCash or str.contains(tUp, "NAS100") or str.contains(tUp, "US100") or str.contains(tUp, "USTEC") or str.contains(tUp, "NDX100") or str.contains(tUp, "NQ1") or str.contains(tUp, "MNQ") or tUp == "NQ")
+isGld = str.contains(tUp, "GLD")
+isXau = not isGld and (str.contains(tUp, "XAU") or str.contains(tUp, "GOLD") or str.contains(tUp, "GC1") or str.contains(tUp, "MGC"))
+isSpy = str.contains(tUp, "SPY")
+isSpxCash = tUp == "SPX" or str.contains(tUp, "GSPC")
+isSpx = isSpxCash or str.contains(tUp, "US500") or str.contains(tUp, "SPX500") or str.contains(tUp, "ES1") or str.contains(tUp, "MES")
+isNvda = str.contains(tUp, "NVDA")
+isCfdOrFut = isXau or (isNasdaq and not isNdxCash) or (isSpx and not isSpxCash) or syminfo.type == "cfd" or syminfo.type == "futures" or syminfo.type == "forex"
+
+presetName = isXau ? "XAUUSD WF" : isQqq ? "QQQ WF" : isNasdaq ? "NAS100 WF" : isSpy ? "SPY WF" : isSpx ? "SPX WF" : isNvda ? "NVDA WF" : isGld ? "GLD WF" : "CUSTOM"
+vpLb = useAutoPreset ? (isXau ? 144 : isNasdaq ? 144 : isQqq ? 96 : isSpy ? 144 : isSpx ? 60 : isNvda ? 60 : isGld ? 60 : inVpLookback) : inVpLookback
+hvnPct = useAutoPreset ? (isXau ? 80.0 : isNasdaq ? 72.0 : isQqq ? 72.0 : isSpy ? 80.0 : isSpx ? 72.0 : isNvda ? 80.0 : isGld ? 80.0 : inHvnPct) : inHvnPct
+imbRat = useAutoPreset ? (isNasdaq or isQqq or isSpy or isNvda ? 2.8 : isXau or isSpx or isGld ? 2.2 : inImbRatio) : inImbRatio
+absMult = useAutoPreset ? (isXau ? 1.55 : isNasdaq ? 1.85 : isQqq ? 1.55 : isSpy ? 1.25 : isSpx ? 1.85 : isNvda ? 1.55 : isGld ? 1.25 : inAbsVolMult) : inAbsVolMult
+wickMin = useAutoPreset ? (isQqq or isSpy ? 0.42 : isXau or isNasdaq or isSpx or isNvda or isGld ? 0.32 : inWickMin) : inWickMin
+emaFilt = useAutoPreset ? (isNasdaq or isSpy ? false : isXau or isQqq or isSpx or isNvda or isGld ? true : inUseEmaFilter) : inUseEmaFilter
+slAtr = useAutoPreset ? (isSpy ? 0.25 : isXau or isNasdaq or isQqq or isSpx or isNvda or isGld ? 0.40 : inSlAtr) : inSlAtr
+rrTp2 = useAutoPreset ? (isQqq or isSpx ? 3.2 : isXau or isNasdaq ? 2.6 : isSpy or isNvda or isGld ? 2.0 : inRrTp2) : inRrTp2
+
+// ============================================================================
+// 2. VOLUMEN REAL + PROXY LIGERO + DELTA / CVD + FLUJO CLIENTES CALLS vs PUTS
+// ============================================================================
+string proxySym = isNdxCash ? "NASDAQ:QQQ" : isSpxCash ? "AMEX:SPY" : syminfo.tickerid
+float proxyVol = request.security(proxySym, timeframe.period, volume, ignore_invalid_symbol=true)
+bool useProxyVol = isSpxCash or (isNdxCash and (na(volume) or volume == 0)) or na(volume) or volume == 0
+float effVol = useProxyVol ? nz(proxyVol, 1.0) : volume
+
+float rngBar = math.max(high - low, syminfo.mintick)
+float bodyBar = math.abs(close - open)
+float uWick = high - math.max(open, close)
+float lWick = math.min(open, close) - low
+float cPos0 = (close - low) / rngBar
+float buyFrac = math.min(0.92, math.max(0.08, 0.50 + 0.35 * (2.0 * cPos0 - 1.0) + 0.15 * ((lWick - uWick) / rngBar)))
+float barBuyVol = effVol * buyFrac
+float barSellVol = math.max(0.0, effVol - barBuyVol)
+float deltaBar = barBuyVol - barSellVol
+
+float upAggr = barBuyVol * (0.5 + cPos0)
+float dnAggr = barSellVol * (0.5 + (1.0 - cPos0))
+float absChg = math.abs(close - nz(close[1], close))
+
+// ============================================================================
+// 3. INDICADORES TOP-LEVEL + GAMMA REGIME + VOLUME PROFILE CACHEADO POR BARRA
+// ============================================================================
+atr14 = ta.atr(14)
+atr5 = ta.atr(5)
+atr20 = ta.atr(20)
+ema21 = ta.ema(close, 21)
+ema50 = ta.ema(close, 50)
+vwapVal = ta.vwap(hlc3)
+volSma20 = ta.sma(effVol, 20)
+vpLow = ta.lowest(low, vpLb)[1]
+vpHigh = ta.highest(high, vpLb)[1]
+swLow3 = ta.lowest(low, 3)
+swHigh3 = ta.highest(high, 3)
+prevLow4 = ta.lowest(low, 4)[1]
+prevHigh4 = ta.highest(high, 4)[1]
+absChgSum10 = math.sum(absChg, 10)
+upFlow10 = math.sum(upAggr, 10)
+dnFlow10 = math.sum(dnAggr, 10)
+tNy = not na(time(timeframe.period, "0930-1630", "America/New_York"))
+tLonNy = not na(time(timeframe.period, "0200-1700", "America/New_York"))
+newDay = dayofmonth(time) != dayofmonth(nz(time[1], time))
+
+var float sessCvd = 0.0
+if newDay or bar_index == 0
+    sessCvd := deltaBar
+else
+    sessCvd += deltaBar
+float cvdSlope3 = sessCvd - nz(sessCvd[3], sessCvd)
+
+bool inHtf = timeframe.isdwm or timeframe.in_seconds(timeframe.period) >= 3600
+bool inRth = switch inSessMode
+    "24 Horas (Sin filtro)" => true
+    "Solo NY (09:30–16:30 ET)" => tNy
+    "Londres + NY (02:00–17:00 ET)" => tLonNy
+    => inHtf ? true : (isCfdOrFut ? tLonNy : tNy)
+
+float vRatio = effVol / math.max(volSma20, 1.0)
+float er10 = math.abs(close - nz(close[10], close)) / math.max(absChgSum10, syminfo.mintick)
+float volExp = atr5 / math.max(atr20, syminfo.mintick)
+bool isGammaNeg = (er10 >= 0.40) and (volExp >= 1.03)
+float callPct = 100.0 * upFlow10 / math.max(upFlow10 + dnFlow10, 1.0)
+float putPct = 100.0 - callPct
+
+var array<float> buyBins = array.new_float(inNBins, 0.0)
+var array<float> sellBins = array.new_float(inNBins, 0.0)
+var array<float> totBins = array.new_float(inNBins, 0.0)
+var array<float> sortedV = array.new_float(inNBins, 0.0)
+
+var int cachedVpBar = -1
+var float cVpLow = close
+var float cBinStep = syminfo.mintick
+var float cPocPx = close
+var float cVahPx = high
+var float cValPx = low
+var float cMaxBinVol = 1.0
+var float cHvnThr = 0.0
+var float cGammaFlip = close
+var float cCallWall = high
+var float cPutWall = low
+
+float nearHvnSup = na
+float nearHvnRes = na
+bool nearHvnBull = false
+bool nearHvnBear = false
+bool nearImbBull = false
+bool nearImbBear = false
+bool roomToCallWall = true
+bool roomToPutWall = true
+bool pbBullZone = false
+bool pbBearZone = false
+
+bool inCalcWin = (last_bar_index - bar_index <= inCalcBars) and bar_index > vpLb + 5
+
+if inCalcWin and (inRth or barstate.islast)
+    if bar_index != cachedVpBar
+        cachedVpBar := bar_index
+        float vpSpan = math.max(vpHigh - vpLow, syminfo.mintick * inNBins)
+        cVpLow := vpLow
+        cBinStep := vpSpan / inNBins
+
+        array.fill(buyBins, 0.0)
+        array.fill(sellBins, 0.0)
+        array.fill(totBins, 0.0)
+
+        for k = 1 to vpLb
+            float mPx = 0.5 * (high[k] + low[k])
+            int bi = int(math.min(inNBins - 1, math.max(0, math.floor((mPx - cVpLow) / cBinStep))))
+            float bvK = nz(barBuyVol[k], 0.0)
+            float svK = nz(barSellVol[k], 0.0)
+            array.set(buyBins, bi, array.get(buyBins, bi) + bvK)
+            array.set(sellBins, bi, array.get(sellBins, bi) + svK)
+            array.set(totBins, bi, array.get(totBins, bi) + bvK + svK)
+
+        int pocIdx = 0
+        float maxV = 0.0
+        float sumVolAll = 0.0
+        for b = 0 to inNBins - 1
+            float tv = array.get(totBins, b)
+            sumVolAll += tv
+            array.set(sortedV, b, tv)
+            if tv > maxV
+                maxV := tv
+                pocIdx := b
+
+        cMaxBinVol := math.max(maxV, 1.0)
+        cPocPx := cVpLow + (pocIdx + 0.5) * cBinStep
+
+        int loB = pocIdx
+        int hiB = pocIdx
+        float accVa = array.get(totBins, pocIdx)
+        while accVa < 0.70 * sumVolAll and (loB > 0 or hiB < inNBins - 1)
+            float vDn = loB > 0 ? array.get(totBins, loB - 1) : -1.0
+            float vUp = hiB < inNBins - 1 ? array.get(totBins, hiB + 1) : -1.0
+            if vUp >= vDn
+                hiB += 1
+                accVa += array.get(totBins, hiB)
+            else
+                loB -= 1
+                accVa += array.get(totBins, loB)
+        cValPx := cVpLow + loB * cBinStep
+        cVahPx := cVpLow + (hiB + 1) * cBinStep
+
+        array.sort(sortedV, order.ascending)
+        int pctIdx = int(math.min(inNBins - 1, math.max(0, math.floor((hvnPct / 100.0) * (inNBins - 1)))))
+        cHvnThr := array.get(sortedV, pctIdx)
+
+    float tolAtr = 0.80 * atr14
+    float bestCwVol = -1.0
+    float bestPwVol = -1.0
+    float rawCallWall = cVahPx
+    float rawPutWall = cValPx
+
+    for b = 0 to inNBins - 1
+        float midB = cVpLow + (b + 0.5) * cBinStep
+        float tvB = array.get(totBins, b)
+        float bvB = array.get(buyBins, b)
+        float svB = array.get(sellBins, b)
+        bool isHvnB = tvB >= cHvnThr and tvB > 0
+
+        if isHvnB
+            if midB >= close - 0.10 * atr14 and tvB > bestCwVol
+                bestCwVol := tvB
+                rawCallWall := midB
+            if midB <= close + 0.10 * atr14 and tvB > bestPwVol
+                bestPwVol := tvB
+                rawPutWall := midB
+            if midB <= close + 0.35 * atr14
+                nearHvnSup := na(nearHvnSup) ? midB : math.abs(close - midB) < math.abs(close - nearHvnSup) ? midB : nearHvnSup
+                if math.abs(low - midB) <= tolAtr or (low <= midB and midB <= close)
+                    nearHvnBull := true
+            if midB >= close - 0.35 * atr14
+                nearHvnRes := na(nearHvnRes) ? midB : math.abs(close - midB) < math.abs(close - nearHvnRes) ? midB : nearHvnRes
+                if math.abs(high - midB) <= tolAtr or (close <= midB and midB <= high)
+                    nearHvnBear := true
+
+        if b > 0 and tvB > 0 and (bvB / math.max(array.get(sellBins, b - 1), 1.0)) >= imbRat
+            if math.abs(low - midB) <= tolAtr
+                nearImbBull := true
+        if b < inNBins - 1 and tvB > 0 and (svB / math.max(array.get(buyBins, b + 1), 1.0)) >= imbRat
+            if math.abs(high - midB) <= tolAtr
+                nearImbBear := true
+
+    if math.abs(low - cValPx) <= tolAtr or math.abs(low - cPocPx) <= tolAtr
+        nearHvnBull := true
+    if math.abs(high - cVahPx) <= tolAtr or math.abs(high - cPocPx) <= tolAtr
+        nearHvnBear := true
+
+    cGammaFlip := 0.5 * (vwapVal + cPocPx)
+    cCallWall := rawCallWall
+    cPutWall := rawPutWall
+    roomToCallWall := ((cCallWall - close) >= 0.45 * atr14) or isGammaNeg
+    roomToPutWall := ((close - cPutWall) >= 0.45 * atr14) or isGammaNeg
+
+    float l2Min = math.min(nz(low[1], low), low)
+    float h2Max = math.max(nz(high[1], high), high)
+    pbBullZone := (close > cGammaFlip) and (l2Min <= math.max(vwapVal, ema21) + 0.35 * atr14 or math.abs(l2Min - cPocPx) <= 0.35 * atr14 or nearImbBull)
+    pbBearZone := (close < cGammaFlip) and (h2Max >= math.min(vwapVal, ema21) - 0.35 * atr14 or math.abs(h2Max - cPocPx) <= 0.35 * atr14 or nearImbBear)
+
+// ============================================================================
+// 4. BURBUJAS, CVD EXHAUSTION, SWEEPS, ANTI-PERSECUCIÓN Y SEÑALES TEMPRANAS
+// ============================================================================
+bool bullAbs = inCalcWin and inRth and (vRatio >= absMult) and ((lWick / rngBar) >= wickMin) and (close > open - 0.15 * rngBar)
+bool bearAbs = inCalcWin and inRth and (vRatio >= absMult) and ((uWick / rngBar) >= wickMin) and (close < open + 0.15 * rngBar)
+
+bool cvdBullExhaust = inCalcWin and inRth and (low <= prevLow4 + 0.20 * atr14) and (buyFrac >= 0.53 or deltaBar > nz(deltaBar[1], 0.0)) and (cPos0 >= 0.48)
+bool cvdBearExhaust = inCalcWin and inRth and (high >= prevHigh4 - 0.20 * atr14) and (buyFrac <= 0.47 or deltaBar < nz(deltaBar[1], 0.0)) and ((1.0 - cPos0) >= 0.48)
+bool bullSweep = inCalcWin and inRth and (low < prevLow4) and (close > prevLow4) and (buyFrac >= 0.54)
+bool bearSweep = inCalcWin and inRth and (high > prevHigh4) and (close < prevHigh4) and (buyFrac <= 0.46)
+
+bool bullZone = nearHvnBull or nearImbBull
+bool bearZone = nearHvnBear or nearImbBear
+bool bullRegime = not emaFilt or (close >= ema50 - 0.40 * atr14)
+bool bearRegime = not emaFilt or (close <= ema50 + 0.40 * atr14)
+bool antiChase = rngBar <= 1.45 * atr14
+
+bool trigAbsL = (bullAbs or (cvdBullExhaust and vRatio >= 0.95)) and bullZone and roomToCallWall and bullRegime and ((not isGammaNeg) or (close >= ema50))
+bool trigSwpL = bullSweep and bullZone and (vRatio >= 1.05) and roomToCallWall and bullRegime
+bool trigPbL = pbBullZone and (isGammaNeg or callPct >= 55.0) and (close >= ema50) and (close > open) and (close > nz(high[1], high)) and (buyFrac >= 0.58) and (rngBar <= 1.25 * atr14)
+
+bool trigAbsS = (bearAbs or (cvdBearExhaust and vRatio >= 0.95)) and bearZone and roomToPutWall and bearRegime and ((not isGammaNeg) or (close <= ema50))
+bool trigSwpS = bearSweep and bearZone and (vRatio >= 1.05) and roomToPutWall and bearRegime
+bool trigPbS = pbBearZone and (isGammaNeg or putPct >= 55.0) and (close <= ema50) and (close < open) and (close < nz(low[1], low)) and (buyFrac <= 0.42) and (rngBar <= 1.25 * atr14)
+
+float maxVwapDist = isGammaNeg ? 3.20 * atr14 : 1.75 * atr14
+bool rawLongSig = antiChase and (trigAbsL or trigSwpL or trigPbL) and ((close - swLow3) <= 1.65 * atr14) and ((close - vwapVal) <= maxVwapDist)
+bool rawShortSig = antiChase and (trigAbsS or trigSwpS or trigPbS) and ((swHigh3 - close) <= 1.65 * atr14) and ((vwapVal - close) <= maxVwapDist)
+
+var int lastSigBar = -999
+var int actDir = 0
+bool canFireLong = (actDir != 1) ? (bar_index - lastSigBar >= 1) : (bar_index - lastSigBar >= 4)
+bool canFireShort = (actDir != -1) ? (bar_index - lastSigBar >= 1) : (bar_index - lastSigBar >= 4)
+bool longSig = barstate.isconfirmed and rawLongSig and canFireLong
+bool shortSig = barstate.isconfirmed and rawShortSig and not longSig and canFireShort
+
+var bool sigActive = false
+var bool sigTp1Hit = false
+var string prevSigSummary = "Ninguna"
+var string actReason = "CVD"
+var float actEntry = na
+var float actSl = na
+var float actTp1 = na
+var float actTp2 = na
+
+if sigActive and bar_index > lastSigBar
+    if actDir == 1
+        if high >= actTp1
+            sigTp1Hit := true
+        float curStopL = sigTp1Hit ? actEntry : actSl
+        if high >= actTp2
+            sigActive := false
+            prevSigSummary := isCfdOrFut ? "Últ. BUY TP2 ✔" : "Últ. CALL TP2 ✔"
+        else if low <= curStopL
+            sigActive := false
+            prevSigSummary := isCfdOrFut ? (sigTp1Hit ? "Últ. BUY BE ✔" : "Últ. BUY SL ✖") : (sigTp1Hit ? "Últ. CALL BE ✔" : "Últ. CALL SL ✖")
+        else if bar_index - lastSigBar > inSigValidBars
+            sigActive := false
+            prevSigSummary := isCfdOrFut ? "Últ. BUY Expirada" : "Últ. CALL Expirada"
+    else if actDir == -1
+        if low <= actTp1
+            sigTp1Hit := true
+        float curStopS = sigTp1Hit ? actEntry : actSl
+        if low <= actTp2
+            sigActive := false
+            prevSigSummary := isCfdOrFut ? "Últ. SELL TP2 ✔" : "Últ. PUT TP2 ✔"
+        else if high >= curStopS
+            sigActive := false
+            prevSigSummary := isCfdOrFut ? (sigTp1Hit ? "Últ. SELL BE ✔" : "Últ. SELL SL ✖") : (sigTp1Hit ? "Últ. PUT BE ✔" : "Últ. PUT SL ✖")
+        else if bar_index - lastSigBar > inSigValidBars
+            sigActive := false
+            prevSigSummary := isCfdOrFut ? "Últ. SELL Expirada" : "Últ. PUT Expirada"
+
+if longSig
+    lastSigBar := bar_index
+    actDir := 1
+    sigActive := true
+    sigTp1Hit := false
+    actReason := trigSwpL ? "Sweep" : trigPbL ? "PB" : (cvdBullExhaust ? "CVD" : "Abs")
+    actEntry := close
+    float rLong = math.max(0.65 * atr14, math.min(2.2 * atr14, actEntry - (swLow3 - slAtr * atr14)))
+    actSl := actEntry - rLong
+    actTp1 := actEntry + 1.2 * rLong
+    actTp2 := actEntry + rrTp2 * rLong
+
+if shortSig
+    lastSigBar := bar_index
+    actDir := -1
+    sigActive := true
+    sigTp1Hit := false
+    actReason := trigSwpS ? "Sweep" : trigPbS ? "PB" : (cvdBearExhaust ? "CVD" : "Abs")
+    actEntry := close
+    float rShort = math.max(0.65 * atr14, math.min(2.2 * atr14, (swHigh3 + slAtr * atr14) - actEntry))
+    actSl := actEntry + rShort
+    actTp1 := actEntry - 1.2 * rShort
+    actTp2 := actEntry - rrTp2 * rShort
+
+// ============================================================================
+// 5. RENDERIZADO VISUAL LIMPIO + HUD MÓVIL (8 FILAS)
+// ============================================================================
+plot(showVwap ? vwapVal : na, "VWAP Sesión", color=color.new(#F59E0B, 10), linewidth=2)
+plot(emaFilt ? ema50 : na, "EMA 50 Régimen", color=color.new(#38BDF8, 45), linewidth=1)
+plot(showVwap and inCalcWin and inRth ? cVahPx : na, "VAH 70%", color=color.new(#F43F5E, 55), style=plot.style_circles)
+plot(showVwap and inCalcWin and inRth ? cValPx : na, "VAL 70%", color=color.new(#10B981, 55), style=plot.style_circles)
+
+fmtVol(v) =>
+    v >= 1000000.0 ? str.tostring(v / 1000000.0, "#.##") + "M" : v >= 1000.0 ? str.tostring(v / 1000.0, "#") + "K" : str.tostring(math.round(v))
+
+if showBubbles and barstate.isconfirmed
+    if bullAbs
+        label.new(bar_index, low - 0.15 * atr14, fmtVol(effVol), style=label.style_circle, color=color.new(#10B981, 20), textcolor=color.white, size=size.small, tooltip="Absorción Alcista · Ratio " + str.tostring(vRatio, "#.##") + "x")
+    if bearAbs
+        label.new(bar_index, high + 0.15 * atr14, fmtVol(effVol), style=label.style_circle, color=color.new(#F43F5E, 20), textcolor=color.white, size=size.small, tooltip="Absorción Bajista · Ratio " + str.tostring(vRatio, "#.##") + "x")
+
+if showSignals
+    if longSig
+        string lblL = (isCfdOrFut ? "▲ BUY [" : "▲ CALL [") + actReason + "]"
+        label.new(bar_index, low - 0.45 * atr14, lblL, style=label.style_label_up, color=color.new(#10B981, 5), textcolor=color.white, size=size.small, tooltip="Entrada " + str.tostring(actEntry, format.mintick) + " | SL " + str.tostring(actSl, format.mintick) + " | TP2 " + str.tostring(actTp2, format.mintick))
+    if shortSig
+        string lblS = (isCfdOrFut ? "▼ SELL [" : "▼ PUT [") + actReason + "]"
+        label.new(bar_index, high + 0.45 * atr14, lblS, style=label.style_label_down, color=color.new(#F43F5E, 5), textcolor=color.white, size=size.small, tooltip="Entrada " + str.tostring(actEntry, format.mintick) + " | SL " + str.tostring(actSl, format.mintick) + " | TP2 " + str.tostring(actTp2, format.mintick))
+
+var array<box> vpBoxes = array.new_box()
+var array<box> hvnBoxes = array.new_box()
+var array<label> ofLabels = array.new_label()
+var array<line> tradeLines = array.new_line()
+
+if barstate.islast and cachedVpBar >= 0
+    for bx in vpBoxes
+        box.delete(bx)
+    array.clear(vpBoxes)
+    for hx in hvnBoxes
+        box.delete(hx)
+    array.clear(hvnBoxes)
+    for lb in ofLabels
+        label.delete(lb)
+    array.clear(ofLabels)
+    for ln in tradeLines
+        line.delete(ln)
+    array.clear(tradeLines)
+
+    int xRight = bar_index + 32
+    int maxBarW = 24
+    int hvnCnt = 0
+    int imbCnt = 0
+
+    for b = 0 to inNBins - 1
+        float yLo = cVpLow + b * cBinStep
+        float yHi = yLo + cBinStep
+        float yMid = 0.5 * (yLo + yHi)
+        float tvB = array.get(totBins, b)
+        float bvB = array.get(buyBins, b)
+        float svB = array.get(sellBins, b)
+        int wCols = math.max(1, int(math.round((tvB / cMaxBinVol) * maxBarW)))
+
+        if showProfile and tvB > 0
+            bool isPoc = math.abs(yMid - cPocPx) < cBinStep * 0.45
+            color barCol = isPoc ? color.new(#F59E0B, 20) : yMid >= close ? color.new(#F43F5E, 28) : color.new(#10B981, 28)
+            array.push(vpBoxes, box.new(xRight - wCols, yHi, xRight, yLo, border_color=na, bgcolor=barCol))
+
+        if showHvn and tvB >= cHvnThr and tvB > 0 and hvnCnt < 6
+            hvnCnt += 1
+            bool bullDom = bvB >= svB
+            float domPct = (math.max(bvB, svB) / tvB) * 100.0
+            color hCol = bullDom ? color.new(#10B981, 84) : color.new(#F43F5E, 84)
+            color bCol = bullDom ? color.new(#10B981, 40) : color.new(#F43F5E, 40)
+            array.push(hvnBoxes, box.new(bar_index - 28, yHi, bar_index + 5, yLo, border_color=bCol, bgcolor=hCol))
+            array.push(ofLabels, label.new(bar_index + 5, yMid, "HVN " + fmtVol(tvB) + " | " + str.tostring(math.round(domPct)) + "%", style=label.style_label_left, color=color.new(bullDom ? #064E3B : #7F1D1D, 15), textcolor=color.white, size=size.tiny))
+
+        if showImb and b > 0 and tvB > 0 and imbCnt < 5
+            float rBuy = bvB / math.max(array.get(sellBins, b - 1), 1.0)
+            if rBuy >= imbRat
+                imbCnt += 1
+                array.push(hvnBoxes, box.new(bar_index - 12, yHi, bar_index + 3, yLo, border_color=color.new(#10B981, 20), bgcolor=color.new(#10B981, 78)))
+                array.push(ofLabels, label.new(bar_index - 12, yMid, str.tostring(rBuy, "#.#") + "x | " + fmtVol(bvB), style=label.style_label_right, color=color.new(#065F46, 15), textcolor=color.white, size=size.tiny))
+        if showImb and b < inNBins - 1 and tvB > 0 and imbCnt < 5
+            float rSell = svB / math.max(array.get(buyBins, b + 1), 1.0)
+            if rSell >= imbRat
+                imbCnt += 1
+                array.push(hvnBoxes, box.new(bar_index - 12, yHi, bar_index + 3, yLo, border_color=color.new(#F43F5E, 20), bgcolor=color.new(#F43F5E, 78)))
+                array.push(ofLabels, label.new(bar_index - 12, yMid, str.tostring(rSell, "#.#") + "x | " + fmtVol(svB), style=label.style_label_right, color=color.new(#881337, 15), textcolor=color.white, size=size.tiny))
+
+    if showProfile
+        array.push(tradeLines, line.new(bar_index - 35, cPocPx, xRight, cPocPx, color=color.new(#F59E0B, 10), width=2, style=line.style_dashed))
+
+    if showWalls
+        array.push(tradeLines, line.new(bar_index - 15, cGammaFlip, bar_index + 8, cGammaFlip, color=color.new(#A855F7, 15), width=2, style=line.style_dotted))
+        array.push(ofLabels, label.new(bar_index + 8, cGammaFlip, "G-FLIP", style=label.style_label_left, color=color.new(#581C87, 15), textcolor=color.white, size=size.tiny))
+        array.push(tradeLines, line.new(bar_index - 12, cCallWall, bar_index + 8, cCallWall, color=color.new(#F43F5E, 25), width=1, style=line.style_dashed))
+        array.push(ofLabels, label.new(bar_index + 8, cCallWall, "CW", style=label.style_label_left, color=color.new(#881337, 15), textcolor=color.white, size=size.tiny))
+        array.push(tradeLines, line.new(bar_index - 12, cPutWall, bar_index + 8, cPutWall, color=color.new(#10B981, 25), width=1, style=line.style_dashed))
+        array.push(ofLabels, label.new(bar_index + 8, cPutWall, "PW", style=label.style_label_left, color=color.new(#065F46, 15), textcolor=color.white, size=size.tiny))
+
+    if showSignals and sigActive and actDir != 0 and not na(actEntry)
+        float dispSl = sigTp1Hit ? actEntry : actSl
+        color slCol = sigTp1Hit ? color.new(#F59E0B, 10) : color.new(#F43F5E, 10)
+        array.push(tradeLines, line.new(lastSigBar, actEntry, bar_index + 6, actEntry, color=color.new(#38BDF8, 10), width=1))
+        array.push(tradeLines, line.new(lastSigBar, dispSl, bar_index + 6, dispSl, color=slCol, width=2))
+        array.push(tradeLines, line.new(lastSigBar, actTp1, bar_index + 6, actTp1, color=color.new(#10B981, 30), width=1, style=line.style_dashed))
+        array.push(tradeLines, line.new(lastSigBar, actTp2, bar_index + 6, actTp2, color=color.new(#10B981, 5), width=2))
+
+// HUD Institucional Compacto para Celular (8 filas)
+var table hud = table.new(position.top_right, 2, 8, bgcolor=color.new(#090D16, 10), border_color=color.new(#324468, 20), border_width=1)
+if showHud and barstate.islast
+    float deltaPct = effVol > 0 ? ((barBuyVol - barSellVol) / effVol) * 100.0 : 0.0
+    string proxyTag = useProxyVol ? (isNdxCash ? " (QQQ)" : isSpxCash ? " (SPY)" : "") : ""
+    string gammaTxt = isGammaNeg ? "GAMMA- (Acelera)" : "GAMMA+ (Frena/Rango)"
+    color gammaCol = isGammaNeg ? #F59E0B : #38BDF8
+
+    string hedgingTxt = if not isGammaNeg
+        close >= cCallWall - 0.45 * atr14 ? "VENDEN Techo (Frenan)" : close <= cPutWall + 0.45 * atr14 ? "COMPRAN Piso (Def.)" : close >= cGammaFlip ? "Frenan Subidas (G+)" : "Amortiguan Caídas (G+)"
+    else
+        close >= cGammaFlip and callPct >= 50.0 ? "COMPRAN Squeeze ▲ (G-)" : "VENDEN Squeeze ▼ (G-)"
+    color hedgCol = str.contains(hedgingTxt, "COMPRAN") ? #10B981 : str.contains(hedgingTxt, "VENDEN") ? #F43F5E : #94A3B8
+
+    string cpTxt = "CALL " + str.tostring(math.round(callPct)) + "% | PUT " + str.tostring(math.round(putPct)) + "%"
+    color cpCol = callPct >= 55.0 ? #10B981 : putPct >= 55.0 ? #F43F5E : color.white
+
+    string divTag = cvdBullExhaust ? " Div+" : cvdBearExhaust ? " Div-" : ""
+    string deltaCvdTxt = (deltaPct >= 0 ? "+" : "") + str.tostring(deltaPct, "#") + "% | CVD " + (cvdSlope3 >= 0 ? "▲" : "▼") + divTag
+    color deltaCol = cvdSlope3 >= 0 ? #10B981 : #F43F5E
+
+    string wallsTxt = str.tostring(cCallWall, format.mintick) + " / " + str.tostring(cPutWall, format.mintick)
+
+    string actSigTxt = sigActive ? ((actDir == 1 ? (isCfdOrFut ? "▲ BUY @ " : "▲ CALL @ ") : (isCfdOrFut ? "▼ SELL @ " : "▼ PUT @ ")) + str.tostring(actEntry, format.mintick) + " [" + actReason + "]" + (sigTp1Hit ? " [BE]" : "")) : ("EN ESPERA (" + prevSigSummary + ")")
+    color actSigCol = sigActive ? (actDir == 1 ? #10B981 : #F43F5E) : #94A3B8
+
+    float dispSlHud = sigTp1Hit ? actEntry : actSl
+    string planTxt = sigActive ? ("SL " + str.tostring(dispSlHud, format.mintick) + " | TP1 " + str.tostring(actTp1, format.mintick) + " | TP2 " + str.tostring(actTp2, format.mintick)) : (isGammaNeg ? "Buscar Pullback a favor" : "Buscar giro en Wall/HVN")
+    color planCol = sigActive ? #38BDF8 : #94A3B8
+
+    table.cell(hud, 0, 0, "OF SNIPER PRO", text_color=#38BDF8, text_size=size.tiny)
+    table.cell(hud, 1, 0, presetName + proxyTag, text_color=color.white, text_size=size.tiny)
+    table.cell(hud, 0, 1, "Gamma Régimen", text_color=#94A3B8, text_size=size.tiny)
+    table.cell(hud, 1, 1, gammaTxt, text_color=gammaCol, text_size=size.tiny)
+    table.cell(hud, 0, 2, "Dealer Hedging", text_color=#94A3B8, text_size=size.tiny)
+    table.cell(hud, 1, 2, hedgingTxt, text_color=hedgCol, text_size=size.tiny)
+    table.cell(hud, 0, 3, "Clientes C/P", text_color=#94A3B8, text_size=size.tiny)
+    table.cell(hud, 1, 3, cpTxt, text_color=cpCol, text_size=size.tiny)
+    table.cell(hud, 0, 4, "Delta / CVD", text_color=#94A3B8, text_size=size.tiny)
+    table.cell(hud, 1, 4, deltaCvdTxt, text_color=deltaCol, text_size=size.tiny)
+    table.cell(hud, 0, 5, "Call / Put Wall", text_color=#94A3B8, text_size=size.tiny)
+    table.cell(hud, 1, 5, wallsTxt, text_color=#F59E0B, text_size=size.tiny)
+    table.cell(hud, 0, 6, "Señal Activa", text_color=#94A3B8, text_size=size.tiny)
+    table.cell(hud, 1, 6, actSigTxt, text_color=actSigCol, text_size=size.tiny)
+    table.cell(hud, 0, 7, "Niveles / Plan", text_color=#94A3B8, text_size=size.tiny)
+    table.cell(hud, 1, 7, planTxt, text_color=planCol, text_size=size.tiny)
+
+// ============================================================================
+// 6. ALERTAS NATIVAS PARA CELULAR Y WEBHOOK JSON
+// ============================================================================
+alertcondition(longSig, title="OF Sniper COMPRA Temprana (BUY/CALL)", message="OF Sniper COMPRA [{{ticker}}] @ {{close}}")
+alertcondition(shortSig, title="OF Sniper VENTA Temprana (SELL/PUT)", message="OF Sniper VENTA [{{ticker}}] @ {{close}}")
+alertcondition(bullAbs or bearAbs or bullSweep or bearSweep, title="Absorción o Sweep Institucional", message="Absorción/Sweep en {{ticker}} @ {{close}}")
+
+if longSig
+    alert('{"engine":"ORDERFLOW_SNIPER","reason":"' + actReason + '","ticker":"' + syminfo.ticker + '","side":"BUY","mt5_side":"BUY","option":"CALL","entry":' + str.tostring(actEntry) + ',"sl":' + str.tostring(actSl) + ',"tp1":' + str.tostring(actTp1) + ',"tp2":' + str.tostring(actTp2) + '}', alert.freq_once_per_bar_close)
+if shortSig
+    alert('{"engine":"ORDERFLOW_SNIPER","reason":"' + actReason + '","ticker":"' + syminfo.ticker + '","side":"SELL","mt5_side":"SELL","option":"PUT","entry":' + str.tostring(actEntry) + ',"sl":' + str.tostring(actSl) + ',"tp1":' + str.tostring(actTp1) + ',"tp2":' + str.tostring(actTp2) + '}', alert.freq_once_per_bar_close)
